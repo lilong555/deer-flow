@@ -1,6 +1,7 @@
 name: Retry review validation
 
 on:
+  workflow_dispatch:
   push:
     branches: [validation/deerflow-7957-review-20261201]
 
