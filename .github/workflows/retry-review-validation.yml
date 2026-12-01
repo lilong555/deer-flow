@@ -1,0 +1,125 @@
+name: Retry review validation
+
+on:
+  push:
+    branches: [validation/deerflow-7957-review-20261201]
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: c4d2f1ccce7bf390cc7ce9751eb97c13b585069e
+  TEST_POSTGRES_URI: postgresql://deerflow:deerflow@localhost:5432/deerflow_test?sslmode=disable
+  DEERFLOW_TEST_WORKFLOW_POSTGRES: postgresql://deerflow:deerflow@localhost:5432/deerflow_test?sslmode=disable
+  DEDUPE_TEST_POSTGRES_URL: postgresql://deerflow:deerflow@localhost:5432/deerflow_test?sslmode=disable
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [focused, shard-1, shard-2, shard-3, shard-4, blocking-io]
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: deerflow
+          POSTGRES_PASSWORD: deerflow
+          POSTGRES_DB: deerflow_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 10s
+          --health-timeout 5s --health-retries 5
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 10s
+          --health-timeout 5s --health-retries 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.11.1'
+      - name: Record source identity
+        run: |
+          mkdir -p "$RUNNER_TEMP/retry-review-evidence"
+          git rev-parse HEAD | tee "$RUNNER_TEMP/retry-review-evidence/commit.txt"
+          sha256sum backend/packages/harness/deerflow/persistence/subagent_batches/sql.py backend/tests/support/subagent_batches.py backend/tests/test_subagent_batch_repository.py backend/tests/test_subagent_batches_router.py > "$RUNNER_TEMP/retry-review-evidence/source.sha256"
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --frozen --group dev --extra postgres
+      - name: Run owning suites and static checks
+        if: matrix.suite == 'focused'
+        working-directory: backend
+        run: |
+          set -o pipefail
+          uv run pytest tests/test_subagent_batch_repository.py tests/test_subagent_batches_router.py tests/test_subagent_batch_service.py tests/test_cancelled_batch_retry.py tests/test_batch_continuation.py tests/test_batch_dependencies.py -q --junitxml="$RUNNER_TEMP/retry-review-evidence/focused.xml" | tee "$RUNNER_TEMP/retry-review-evidence/focused.log"
+          make lint
+          cd ..
+          python scripts/check_agent_guidance.py --base-ref 5f6d7c06e0896f4c92aebe7bfb01f5a5d21952ae --head-ref "$SOURCE_SHA"
+          git diff --exit-code
+      - name: Verify the three regressions against the original SQL implementation
+        if: matrix.suite == 'focused'
+        working-directory: backend
+        run: |
+          uv run python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import xml.etree.ElementTree as ET
+
+          evidence = Path(os.environ['RUNNER_TEMP']) / 'retry-review-evidence'
+          baseline = Path(os.environ['RUNNER_TEMP']) / 'retry-baseline'
+          subprocess.run(['git', 'worktree', 'add', '--detach', str(baseline), os.environ['SOURCE_SHA']], check=True)
+          sql = 'backend/packages/harness/deerflow/persistence/subagent_batches/sql.py'
+          original = subprocess.check_output(['git', 'show', '5f6d7c06e0896f4c92aebe7bfb01f5a5d21952ae:' + sql])
+          (baseline / sql).write_bytes(original)
+          env = os.environ.copy()
+          env['PYTHONPATH'] = os.pathsep.join(str(baseline / path) for path in ['backend', 'backend/packages/harness', 'backend/packages/extension-api'])
+          command = [sys.executable, '-m', 'pytest', 'tests/test_subagent_batch_repository.py', '-q', '-k', 'test_stale_retry_preserves_new_attempt_and_continuation', '--junitxml=' + str(evidence / 'baseline.xml')]
+          with (evidence / 'baseline.log').open('wb') as log:
+              result = subprocess.run(command, cwd=baseline / 'backend', env=env, stdout=log, stderr=subprocess.STDOUT)
+          print((evidence / 'baseline.log').read_text())
+          cases = ET.parse(evidence / 'baseline.xml').findall('.//testcase')
+          assert result.returncode == 1, result.returncode
+          assert len(cases) == 3, len(cases)
+          assert all(case.find('failure') is not None for case in cases)
+          assert not ET.parse(evidence / 'baseline.xml').findall('.//error')
+          print('All three relocated regressions fail against the original SQL implementation.')
+          PY
+      - name: Run complete backend shard
+        if: startsWith(matrix.suite, 'shard-')
+        working-directory: backend
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -o pipefail
+          make test-shard SPLITS=4 GROUP="${SUITE#shard-}" | tee "$RUNNER_TEMP/retry-review-evidence/backend.log"
+      - name: Run strict blocking-I/O suite
+        if: matrix.suite == 'blocking-io'
+        working-directory: backend
+        run: |
+          set -o pipefail
+          make test-blocking-io | tee "$RUNNER_TEMP/retry-review-evidence/blocking-io.log"
+      - name: Verify source identity after validation
+        if: always()
+        run: sha256sum --check "$RUNNER_TEMP/retry-review-evidence/source.sha256"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: retry-review-${{ matrix.suite }}
+          path: ${{ runner.temp }}/retry-review-evidence/
+          retention-days: 14
